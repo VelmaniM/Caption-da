@@ -1,0 +1,21 @@
+{
+  "framework": null,
+  "installCommand": "echo 'Static build — no install needed'",
+  "buildCommand": "sh scripts/build-vercel.sh",
+  "outputDirectory": "public",
+  "headers": [
+    {
+      "source": "/fonts/(.*)",
+      "headers": [
+        { "key": "Cache-Control", "value": "public, max-age=31536000, immutable" },
+        { "key": "Access-Control-Allow-Origin", "value": "*" }
+      ]
+    },
+    {
+      "source": "/static/config.js",
+      "headers": [
+        { "key": "Cache-Control", "value": "no-store" }
+      ]
+    }
+  ]
+}

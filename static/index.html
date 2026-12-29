@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Caption-da</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='18' fill='%2309090B'/%3E%3Crect x='14' y='26' width='22' height='12' rx='6' fill='%23B6FF2E'/%3E%3Crect x='40' y='26' width='10' height='12' rx='6' fill='%23FFFFFF'/%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Poppins:wght@700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <input type="file" id="mediaInput" accept="video/*,audio/*,.mkv,.mov,.m4v,.mp3,.wav,.m4a,.flac" hidden />
+  <input type="file" id="srtInput" accept=".srt,.vtt,text/plain" hidden />
+  <input type="file" id="fontInput" accept=".ttf,.otf" hidden />
+
+  <!-- Minimal Navigation Topbar -->
+  <header class="topbar">
+    <div class="tb-left">
+      <button type="button" class="brand" id="brandHomeBtn">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-name">Caption-da</span>
+      </button>
+    </div>
+
+    <nav class="main-nav" id="mainNav" role="tablist" aria-label="Pages">
+      <button type="button" class="nav-pill active" data-page="home">Home</button>
+      <button type="button" class="nav-pill" data-page="edit">Edit</button>
+      <button type="button" class="nav-pill" data-page="enhance">Enhance</button>
+      <button type="button" class="nav-pill" data-page="export">Export</button>
+    </nav>
+
+    <div class="tb-right">
+      <div class="aspect-group hidden" id="aspectGroup">
+        <button type="button" class="seg-btn active" data-aspect="9:16">9:16</button>
+        <button type="button" class="seg-btn" data-aspect="16:9">16:9</button>
+        <button type="button" class="seg-btn" data-aspect="1:1">1:1</button>
+      </div>
+      <button type="button" class="icon-btn hidden" id="undoBtn" title="Undo (⌘Z)" disabled>
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>
+      </button>
+      <button type="button" class="icon-btn hidden" id="redoBtn" title="Redo (⇧⌘Z)" disabled>
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 14 5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/></svg>
+      </button>
+      <button type="button" class="icon-btn" id="themeBtn" title="Theme">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+      </button>
+      <button type="button" class="icon-btn hidden" id="newBtn" title="New file">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <!-- PAGE 1: HOME -->
+  <main class="page page-home active" id="page-home">
+    <div class="home-wrap">
+      <div class="dropzone" id="dropzone" role="button" tabindex="0">
+        <div class="dz-icon" aria-hidden="true">
+          <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 16V4m0 0-4 4m4-4 4 4" />
+            <path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+          </svg>
+        </div>
+        <div class="dz-title" id="dzTitle">Drop video or audio</div>
+        <div class="mode-pills" id="launchModePills">
+          <button type="button" class="pill active" data-gs="false">Video</button>
+          <button type="button" class="pill" data-gs="true">Green Screen</button>
+        </div>
+        <button type="button" class="accent-btn" id="newProjectBtn">+ New Project</button>
+      </div>
+
+      <div class="projects-wrap hidden" id="projectsWrap">
+        <div class="projects-head">
+          <span class="section-label">Projects</span>
+          <span class="proj-count" id="projCount">0</span>
+        </div>
+        <div class="projects-grid" id="projectsGrid"></div>
+      </div>
+    </div>
+  </main>
+
+  <!-- PAGE 2: EDIT (Left Controls + Right Fixed Preview; switches to CapCut layout on 16:9!) -->
+  <section class="page page-edit" id="page-edit">
+    <div class="edit-shell" id="editShell">
+      <!-- Left Inspector (bottom bar on 16:9 CapCut layout) -->
+      <aside class="inspector">
+        <nav class="insp-tabs" role="tablist">
+          <button type="button" class="insp-tab active" data-tab="captions">Captions</button>
+          <button type="button" class="insp-tab" data-tab="style">Style</button>
+          <button type="button" class="insp-tab" data-tab="trim">Trim</button>
+        </nav>
+
+        <!-- Captions Pane -->
+        <div class="insp-pane active" id="pane-captions">
+          <div class="pane-controls">
+            <select id="langSelect" class="field-select" aria-label="Language"></select>
+            <div class="btn-row">
+              <button type="button" class="accent-btn flex-1" id="generateBtn">Generate</button>
+              <button type="button" class="ghost-btn" id="importSrtBtn" title="Import SRT">SRT ↑</button>
+              <button type="button" class="ghost-btn hidden" id="dlSrtBtn" title="Download SRT">SRT ↓</button>
+            </div>
+          </div>
+          <div class="cap-stat hidden" id="capStat"></div>
+        </div>
+
+        <!-- Style Pane -->
+        <div class="insp-pane" id="pane-style">
+          <div class="section">
+            <div class="section-label">Template</div>
+            <div class="tpl-grid" id="tplGrid">
+              <button type="button" class="tpl-card active" data-tpl="punch"><span class="tpl-pv punch">PUNCH</span><span class="tpl-name">Punch</span></button>
+              <button type="button" class="tpl-card" data-tpl="karaoke"><span class="tpl-pv karaoke">SING</span><span class="tpl-name">Karaoke</span></button>
+              <button type="button" class="tpl-card" data-tpl="neon"><span class="tpl-pv neon">NEON</span><span class="tpl-name">Neon</span></button>
+              <button type="button" class="tpl-card" data-tpl="boxpop"><span class="tpl-pv boxpop">BOX</span><span class="tpl-name">Box</span></button>
+              <button type="button" class="tpl-card" data-tpl="fire"><span class="tpl-pv fire">FIRE</span><span class="tpl-name">Fire</span></button>
+              <button type="button" class="tpl-card" data-tpl="ice"><span class="tpl-pv ice">ICE</span><span class="tpl-name">Ice</span></button>
+              <button type="button" class="tpl-card" data-tpl="gold"><span class="tpl-pv gold">GOLD</span><span class="tpl-name">Gold</span></button>
+              <button type="button" class="tpl-card" data-tpl="stairs"><span class="tpl-pv stairs">STAIR</span><span class="tpl-name">Stairs</span></button>
+              <button type="button" class="tpl-card" data-tpl="scatter"><span class="tpl-pv scatter">SCAT</span><span class="tpl-name">Scatter</span></button>
+              <button type="button" class="tpl-card" data-tpl="slide_glow"><span class="tpl-pv glow">GLOW</span><span class="tpl-name">Glow</span></button>
+              <button type="button" class="tpl-card" data-tpl="letter_slide"><span class="tpl-pv slide">SLIDE</span><span class="tpl-name">Slide</span></button>
+              <button type="button" class="tpl-card" data-tpl="clean"><span class="tpl-pv clean">CLEAN</span><span class="tpl-name">Clean</span></button>
+            </div>
+          </div>
+
+          <div class="section">
+            <div class="section-label">Colors</div>
+            <div class="preset-row" id="colorPresets">
+              <button type="button" class="preset-dot" data-text="#FFFFFF" data-active="#B6FF2E" title="Lime" style="background:#B6FF2E"></button>
+              <button type="button" class="preset-dot" data-text="#FFFFFF" data-active="#00E5FF" title="Cyber" style="background:#00E5FF"></button>
+              <button type="button" class="preset-dot" data-text="#FFFFFF" data-active="#FFD02A" title="Gold" style="background:#FFD02A"></button>
+              <button type="button" class="preset-dot" data-text="#FFF3C4" data-active="#FF6B00" title="Sunset" style="background:#FF6B00"></button>
+              <button type="button" class="preset-dot" data-text="#FFFFFF" data-active="#34D399" title="Mint" style="background:#34D399"></button>
+              <button type="button" class="preset-dot" data-text="#FFFFFF" data-active="#FF4D8D" title="Rose" style="background:#FF4D8D"></button>
+              <button type="button" class="preset-dot" data-text="#FFFFFF" data-active="#A78BFA" title="Violet" style="background:#A78BFA"></button>
+              <button type="button" class="preset-dot" data-text="#E4E4E7" data-active="#FFFFFF" title="Mono" style="background:#FFFFFF"></button>
+            </div>
+            <div class="color-row">
+              <label class="color-chip"><input type="color" id="textColor" value="#FFFFFF" /><span>Text</span></label>
+              <label class="color-chip"><input type="color" id="activeColor" value="#B6FF2E" /><span>Active</span></label>
+              <label class="color-chip"><input type="color" id="bgColor" value="#111111" /><span>Box</span></label>
+              <button type="button" class="chip active" id="capsToggle" title="Uppercase">AA</button>
+              <button type="button" class="chip active" id="shadowToggle" title="Shadow">Sh</button>
+            </div>
+          </div>
+
+          <div class="section">
+            <div class="section-row">
+              <span class="section-label">Font</span>
+              <button type="button" class="link-btn" id="uploadFontBtn">+ Font</button>
+            </div>
+            <div class="font-grid" id="fontGrid"></div>
+          </div>
+
+          <div class="section">
+            <div class="section-label">Motion</div>
+            <div class="seg-row" id="animGroup">
+              <button type="button" class="chip active" data-anim="pop">Pop</button>
+              <button type="button" class="chip" data-anim="zoom">Zoom</button>
+              <button type="button" class="chip" data-anim="bounce">Bounce</button>
+              <button type="button" class="chip" data-anim="fade">Fade</button>
+              <button type="button" class="chip" data-anim="typewriter">Type</button>
+            </div>
+          </div>
+
+          <div class="section">
+            <div class="section-label">Active</div>
+            <div class="seg-row" id="hlGroup">
+              <button type="button" class="chip active" data-hl="color">Color</button>
+              <button type="button" class="chip" data-hl="pill">Pill</button>
+              <button type="button" class="chip" data-hl="shine">Shine</button>
+              <button type="button" class="chip" data-hl="underline">Line</button>
+              <button type="button" class="chip" data-hl="outline">Outline</button>
+            </div>
+          </div>
+
+          <div class="section sliders">
+            <label class="slider-row"><span>Size</span><input type="range" id="sizeRange" min="28" max="110" value="58" /><span class="val" id="sizeVal">58</span></label>
+            <label class="slider-row"><span>X</span><input type="range" id="xPosRange" min="10" max="90" value="50" /><span class="val" id="xPosVal">50%</span></label>
+            <label class="slider-row"><span>Y</span><input type="range" id="yPosRange" min="10" max="92" value="74" /><span class="val" id="yPosVal">74%</span></label>
+            <label class="slider-row"><span>Words</span><input type="range" id="wplRange" min="1" max="6" value="3" /><span class="val" id="wplVal">3</span></label>
+            <label class="slider-row"><span>Stroke</span><input type="range" id="strokeRange" min="0" max="16" value="6" /><span class="val" id="strokeVal">6</span></label>
+            <label class="slider-row"><span>Glow</span><input type="range" id="glowRange" min="0" max="24" value="0" /><span class="val" id="glowVal">0</span></label>
+          </div>
+
+          <div class="section hidden" id="gsColorSection">
+            <div class="color-row">
+              <label class="color-chip"><input type="color" id="gsColor" value="#00FF00" /><span>Screen</span></label>
+              <button type="button" class="chip" data-gshex="#00FF00">Green</button>
+              <button type="button" class="chip" data-gshex="#0047FF">Blue</button>
+              <button type="button" class="chip" data-gshex="#09090B">Dark</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Trim Pane -->
+        <div class="insp-pane" id="pane-trim">
+          <div class="pane-controls">
+            <div class="seg-row" id="trimStyleGroup">
+              <button type="button" class="chip" data-tstyle="gentle">Gentle</button>
+              <button type="button" class="chip active" data-tstyle="natural">Natural</button>
+              <button type="button" class="chip" data-tstyle="tight">Tight</button>
+            </div>
+            <button type="button" class="accent-btn w-full" id="autoTrimBtn">Auto Trim</button>
+          </div>
+          <div class="trim-summary hidden" id="trimSummary"></div>
+          <div class="cut-list" id="cutList"></div>
+        </div>
+      </aside>
+
+      <!-- Fixed Right Video Edit Stage (Top full-width in 16:9 CapCut layout!) -->
+      <div class="stage">
+        <div class="stage-frame ratio-9-16" id="stageFrame">
+          <video id="mediaEl" playsinline preload="metadata"></video>
+          <div class="gs-layer hidden" id="gsLayer"></div>
+          <canvas id="captionCanvas"></canvas>
+
+          <!-- Floating Inline On-Video Caption Editor -->
+          <div class="inline-cap-editor hidden" id="inlineCapEditor">
+            <input type="text" id="inlineCapInput" autocomplete="off" />
+            <button type="button" id="inlineCapSave" title="Save">✓</button>
+            <button type="button" id="inlineCapCancel" title="Cancel">✕</button>
+          </div>
+
+          <button type="button" class="stage-edit-pill hidden" id="stageEditPill" title="Edit caption">Edit Text</button>
+
+          <div class="safe-zone hidden" id="safeZone" aria-hidden="true">
+            <div class="sz-top"></div>
+            <div class="sz-right"></div>
+            <div class="sz-bottom"></div>
+          </div>
+        </div>
+
+        <div class="transport">
+          <button type="button" class="play-btn" id="playBtn" title="Space">
+            <svg id="playIcon" width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M7 4v16l13-8z"/></svg>
+          </button>
+          <span class="time-readout"><span id="curTime">0:00.0</span><span class="dim"> / </span><span id="totTime" class="dim">0:00.0</span></span>
+          <div class="transport-right">
+            <button type="button" class="mini-toggle" id="resetPosBtn" title="Center caption">Center</button>
+            <button type="button" class="mini-toggle" id="safeZoneBtn">Safe</button>
+            <button type="button" class="mini-toggle" id="gsToggleBtn">BG</button>
+            <select id="rateSelect" class="mini-select" aria-label="Speed">
+              <option value="0.75">0.75×</option>
+              <option value="1" selected>1×</option>
+              <option value="1.25">1.25×</option>
+              <option value="1.5">1.5×</option>
+              <option value="2">2×</option>
+            </select>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Full-Width Bottom Timeline -->
+    <footer class="timeline">
+      <div class="tl-inner" id="tlInner">
+        <div class="tl-ruler" id="tlRuler"></div>
+        <div class="tl-track tl-captions" id="tlCaptions"></div>
+        <div class="tl-track tl-media" id="tlMedia">
+          <canvas id="waveCanvas"></canvas>
+          <div class="tl-cuts" id="tlCuts"></div>
+        </div>
+        <div class="playhead" id="playhead"></div>
+      </div>
+    </footer>
+  </section>
+
+  <!-- PAGE 3: ENHANCE (4K HD Clarity / Smooth / Denoise + Before/After Slider) -->
+  <section class="page page-enhance" id="page-enhance">
+    <div class="enhance-grid">
+      <aside class="enhance-panel">
+        <div class="section">
+          <div class="section-label">Presets</div>
+          <div class="seg-row" id="enhPresets">
+            <button type="button" class="chip active" data-preset="4k_hd">4K HD</button>
+            <button type="button" class="chip" data-preset="clean">Denoise</button>
+            <button type="button" class="chip" data-preset="cinema">Cinema</button>
+          </div>
+        </div>
+        <div class="section sliders">
+          <label class="slider-row"><span>Clarity</span><input type="range" id="enhClarity" min="0" max="100" value="65" /><span class="val" id="enhClarityVal">65</span></label>
+          <label class="slider-row"><span>Denoise</span><input type="range" id="enhDenoise" min="0" max="100" value="40" /><span class="val" id="enhDenoiseVal">40</span></label>
+          <label class="slider-row"><span>Contrast</span><input type="range" id="enhContrast" min="80" max="140" value="110" /><span class="val" id="enhContrastVal">1.10</span></label>
+          <label class="slider-row"><span>Color</span><input type="range" id="enhSat" min="50" max="160" value="115" /><span class="val" id="enhSatVal">1.15</span></label>
+          <label class="slider-row"><span>Bright</span><input type="range" id="enhBright" min="-20" max="20" value="2" /><span class="val" id="enhBrightVal">+2</span></label>
+        </div>
+        <div class="section">
+          <div class="seg-row">
+            <button type="button" class="chip active" id="enhUpscaleToggle">4K Upscale</button>
+            <button type="button" class="chip active" id="enhSmoothToggle">Smooth 60</button>
+          </div>
+        </div>
+        <div class="section">
+          <button type="button" class="accent-btn w-full" id="runEnhanceBtn">Enhance Video</button>
+          <div class="export-progress hidden" id="enhProgress">
+            <div class="ep-bar"><div class="ep-fill" id="enhFill"></div></div>
+            <div class="ep-label" id="enhLabel">0%</div>
+          </div>
+          <a class="ghost-btn w-full hidden" id="dlEnhancedLink" download="caption-da-enhanced.mp4" style="display:flex;align-items:center;justify-content:center;text-decoration:none;">Save Enhanced</a>
+        </div>
+      </aside>
+
+      <div class="compare-stage">
+        <div class="compare-box" id="compareBox">
+          <video id="cmpBefore" class="cmp-vid cmp-before" muted playsinline preload="metadata"></video>
+          <div class="cmp-after-wrap" id="cmpAfterWrap">
+            <video id="cmpAfter" class="cmp-vid cmp-after" muted playsinline preload="metadata"></video>
+          </div>
+          <span class="cmp-tag left">Before</span>
+          <span class="cmp-tag right">After</span>
+          <div class="cmp-divider" id="cmpDivider">
+            <div class="cmp-handle">↔</div>
+          </div>
+        </div>
+        <div class="transport">
+          <button type="button" class="play-btn" id="cmpPlayBtn" title="Play / Pause">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M7 4v16l13-8z"/></svg>
+          </button>
+          <input type="range" id="cmpSeek" min="0" max="100" value="0" step="0.1" class="cmp-seek" />
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- PAGE 4: EXPORT -->
+  <section class="page page-export" id="page-export">
+    <div class="export-card">
+      <div class="exp-head">
+        <span class="exp-title">Export</span>
+        <span class="exp-file" id="expFileName">—</span>
+      </div>
+
+      <div class="section">
+        <div class="section-label">Quality</div>
+        <div class="seg-row" id="resGroup">
+          <button type="button" class="chip" data-res="720p">720p</button>
+          <button type="button" class="chip active" data-res="1080p">1080p</button>
+          <button type="button" class="chip" data-res="4k">4K</button>
+        </div>
+      </div>
+
+      <div class="section">
+        <div class="section-label">Frame Rate</div>
+        <div class="seg-row" id="fpsGroup">
+          <button type="button" class="chip" data-fps="30">30 fps</button>
+          <button type="button" class="chip active" data-fps="60">60 fps</button>
+        </div>
+      </div>
+
+      <div class="section">
+        <div class="section-label">Ratio</div>
+        <div class="seg-row" id="expAspectGroup">
+          <button type="button" class="chip active" data-aspect="9:16">9:16</button>
+          <button type="button" class="chip" data-aspect="16:9">16:9</button>
+          <button type="button" class="chip" data-aspect="1:1">1:1</button>
+        </div>
+      </div>
+
+      <div class="section">
+        <div class="seg-row">
+          <button type="button" class="chip" id="expEnhanceToggle">Apply Enhance</button>
+          <button type="button" class="chip" id="expGsToggle">Green Screen</button>
+        </div>
+      </div>
+
+      <div class="export-progress hidden" id="exportProgress">
+        <div class="ep-bar"><div class="ep-fill" id="epFill"></div></div>
+        <div class="ep-label" id="epLabel">0%</div>
+      </div>
+
+      <div class="btn-row">
+        <button type="button" class="ghost-btn flex-1" id="exportSrtBtn">Download SRT</button>
+        <button type="button" class="primary-btn flex-1" id="exportMp4Btn">Render MP4</button>
+      </div>
+      <a class="accent-btn w-full hidden" id="downloadMp4Link" download="caption-da.mp4">Save MP4</a>
+    </div>
+  </section>
+
+  <div class="toast-wrap" id="toastWrap" aria-live="polite"></div>
+  <script src="/static/config.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>
