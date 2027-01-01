@@ -12,8 +12,12 @@ AI-powered video captioning, Tanglish/multilingual transcription, Auto-Trim, Enh
 ### Backend (Render)
 | Variable | Required | Description |
 |---|---|---|
-| `GEMINI_API_KEY` | Yes (for cloud AI captions) | Google Gemini API key |
+| `GEMINI_API_KEY` | Yes (for cloud AI captions) | Google Gemini API key (runs 2-pass audio transcription + repeat/timing QA) |
+| `GEMINI_MODEL` | Optional | Preferred Gemini model (defaults to `gemini-flash-latest` with fast fallbacks) |
+| `ANTHROPIC_API_KEY` | Optional | Enables optional Claude text-QA refinement pass after audio transcription |
+| `ANTHROPIC_MODEL` | Optional | Claude model ID (defaults to `claude-sonnet-4-5`) |
 | `ALLOWED_ORIGINS` | Recommended | Comma-separated allowed CORS origins (e.g. `https://caption-da.vercel.app`) or `*` |
+| `MAX_UPLOAD_MB` | Optional | Max upload size in MB (default `250`) |
 | `GROQ_API_KEY` | Optional | Fallback Whisper transcription key |
 | `OPENAI_API_KEY` | Optional | Fallback OpenAI Whisper key |
 

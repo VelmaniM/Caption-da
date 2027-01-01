@@ -15,6 +15,23 @@ import httpx
 from .config import FFMPEG_BIN, SUPPORTED_LANGUAGES
 
 # ---------------------------------------------------------------------------
+# Universal Unicode normalization & helpers
+# ---------------------------------------------------------------------------
+
+_WORD_NORM_RE = re.compile(r"[^\w\u0900-\u0DFF\u3040-\u9FFF\uAC00-\uD7AF\u0600-\u06FF]")
+_PURE_PUNCT_RE = re.compile(r"^[\.,!?;:…—–\-]+$")
+
+_DEFAULT_GEMINI_MODELS = (
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "gemini-3-flash-preview",
+    "gemini-3.7-flash",
+    "gemini-flash-latest",
+    "gemini-3.5-flash-lite",
+    "gemini-flash-lite-latest",
+)
+
+# ---------------------------------------------------------------------------
 # Spoken Tamil -> natural Tanglish dictionary + phonetic fallback
 # ---------------------------------------------------------------------------
 
@@ -39,7 +56,7 @@ _SPOKEN_TAMIL_MAP = {
     "இது": "idhu", "அது": "adhu", "இவன்": "ivan", "அவன்": "avan", "நம்ம": "namma",
     "எனக்கு": "enaku", "உனக்கு": "unaku", "நான்": "naan", "நீ": "nee", "நீங்க": "neenga",
     "நாங்க": "naanga", "வாடா": "vaada", "போடா": "poda", "டா": "da", "டேய்": "dei",
-    "அய்யோ": "aiyyo", "ஆனா": "aana", "ஆனா": "aana", "கூட": "kooda", "தான்": "dhaan",
+    "அய்யோ": "aiyyo", "ஆனா": "aana", "கூட": "kooda", "தான்": "dhaan",
     "வந்தாச்சு": "vandhaachu", "முடிஞ்சது": "mudinjadhu", "சரி": "sari", "வேற": "vera",
     "மட்டும்": "mattum", "எல்லாம்": "ellam", "ஒரு": "oru", "ரெண்டு": "rendu", "மூணு": "moonu",
     "பாய்": "bye", "ஹலோ": "hello", "ஹாய்": "hi", "வேண்டாம்": "vendaam", "வேணாம்": "venaam",
@@ -92,6 +109,10 @@ _HALLUCINATION_PHRASES = {
     "subtitles by",
     "amara.org",
 }
+
+
+def _word_norm(txt: str) -> str:
+    return _WORD_NORM_RE.sub("", (txt or "").lower())
 
 
 def transliterate_tamil(text: str) -> str:
@@ -181,74 +202,153 @@ def available_engines() -> dict[str, bool]:
         has_fw = False
     return {
         "gemini": bool(os.environ.get("GEMINI_API_KEY")),
+        "claude": bool(os.environ.get("ANTHROPIC_API_KEY")),
         "groq": bool(os.environ.get("GROQ_API_KEY")),
         "openai": bool(os.environ.get("OPENAI_API_KEY")),
         "local": has_fw,
     }
 
 
-_HTTP_CLIENT = httpx.Client(timeout=90.0)
+_HTTP_CLIENT = httpx.Client(timeout=50.0)
 
 
-def _extract_wav_16k(media_path: Path, out_wav: Path, clean_voice: bool = True) -> None:
-    """Crisp mono extraction (gentle highpass + dynaudnorm; preserves high-frequency consonants)."""
+def _extract_wav_16k(
+    media_path: Path,
+    out_wav: Path,
+    clean_voice: bool = True,
+    start_sec: Optional[float] = None,
+    duration_sec: Optional[float] = None,
+) -> None:
+    """Crisp mono extraction (gentle highpass + dynaudnorm; preserves consonants & fast syllables)."""
     if not FFMPEG_BIN:
         raise RuntimeError("ffmpeg is not available.")
-    cmd = [FFMPEG_BIN, "-y", "-v", "error", "-i", str(media_path), "-vn"]
+    cmd = [FFMPEG_BIN, "-nostdin", "-y", "-v", "error"]
+    if start_sec is not None and start_sec > 0:
+        cmd += ["-ss", f"{start_sec:.3f}"]
+    cmd += ["-i", str(media_path)]
+    if duration_sec is not None and duration_sec > 0:
+        cmd += ["-t", f"{duration_sec:.3f}"]
+    cmd += ["-vn"]
     if clean_voice:
         cmd += ["-af", "highpass=f=70,dynaudnorm=f=150:g=15"]
     cmd += ["-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le", str(out_wav)]
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
     if res.returncode != 0:
-        fb = [
-            FFMPEG_BIN, "-y", "-v", "error",
-            "-i", str(media_path), "-vn",
-            "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(out_wav),
-        ]
-        res2 = subprocess.run(fb, capture_output=True, text=True)
+        fb = [FFMPEG_BIN, "-nostdin", "-y", "-v", "error"]
+        if start_sec is not None and start_sec > 0:
+            fb += ["-ss", f"{start_sec:.3f}"]
+        fb += ["-i", str(media_path)]
+        if duration_sec is not None and duration_sec > 0:
+            fb += ["-t", f"{duration_sec:.3f}"]
+        fb += ["-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(out_wav)]
+        res2 = subprocess.run(fb, capture_output=True, text=True, timeout=120)
         if res2.returncode != 0:
             raise RuntimeError(f"Audio extraction failed: {res2.stderr.strip()[:240]}")
 
 
+def _probe_audio_duration(media_path: Path) -> float:
+    from .config import FFPROBE_BIN
+    if not FFPROBE_BIN:
+        return 0.0
+    try:
+        res = subprocess.run(
+            [FFPROBE_BIN, "-v", "error", "-show_entries", "format=duration", "-of", "default=nk=1:nw=1", str(media_path)],
+            capture_output=True, text=True, timeout=15,
+        )
+        return max(0.0, float((res.stdout or "0").strip()))
+    except Exception:
+        return 0.0
+
+
 def _clean_words(words: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Strip Whisper hallucination loops (e.g. 'paarkkum paarkkum paarkkum...') and junk."""
+    """Normalize punctuation, preserve real repeats, and strip runaway hallucination loops across ALL scripts."""
     if not words:
         return []
-    cleaned: list[dict[str, Any]] = []
-    repeat_count = 0
-    prev_norm = ""
 
+    # Step 1: Merge orphan punctuation tokens (e.g. ',') onto previous spoken word
+    merged: list[dict[str, Any]] = []
     for w in words:
         txt = (w.get("text") or "").strip()
         if not txt:
             continue
-        norm = re.sub(r"[^a-z0-9\u0B80-\u0BFF\u0900-\u097F]", "", txt.lower())
+        if _is_sound_cue(txt):
+            merged.append({**w, "text": txt, "is_sfx": True})
+            continue
+        if _PURE_PUNCT_RE.match(txt):
+            if merged and not merged[-1].get("is_sfx"):
+                merged[-1]["text"] = merged[-1]["text"] + txt
+                merged[-1]["end"] = max(float(merged[-1]["end"]), float(w.get("end") or merged[-1]["end"]))
+            continue
+        norm = _word_norm(txt)
         if not norm:
             continue
-        if norm == prev_norm:
+        merged.append({**w, "text": txt})
+
+    # Step 2: Smart repeat suppression (never deletes legitimate non-Latin words or confirmed 2x repeats!)
+    cleaned: list[dict[str, Any]] = []
+    repeat_count = 0
+    prev_norm = ""
+    prev_sfx = ""
+    for w in merged:
+        if w.get("is_sfx"):
+            sfx_key = w["text"].strip().lower()
+            if sfx_key == prev_sfx and cleaned and cleaned[-1].get("is_sfx"):
+                cleaned[-1]["end"] = max(float(cleaned[-1]["end"]), float(w.get("end") or cleaned[-1]["end"]))
+                continue
+            prev_sfx = sfx_key
+            prev_norm = ""
+            repeat_count = 0
+            cleaned.append(w)
+            continue
+        prev_sfx = ""
+        norm = _word_norm(w["text"])
+        if norm and norm == prev_norm:
             repeat_count += 1
-            if repeat_count >= 2:
-                # Never allow 3+ identical consecutive word loops
+            dur_w = float(w.get("end") or 0.0) - float(w.get("start") or 0.0)
+            allowed = 3 if bool(w.get("repeat_ok")) else 1  # allows 2x natural repeats; up to 4x if confirmed
+            if repeat_count > allowed:
+                continue
+            # Drop ultra-tiny phantom echo duplicate (<0.07s) unless explicitly confirmed
+            if repeat_count >= 2 and dur_w < 0.07 and not bool(w.get("repeat_ok")):
                 continue
         else:
             prev_norm = norm
             repeat_count = 0
         cleaned.append(w)
 
-    # Drop 2-word alternating loop tails (e.g. "varu paaru varu paaru varu paaru")
+    # Step 3: Drop 2-word alternating hallucination loop tails (universal Unicode safe!)
     final: list[dict[str, Any]] = []
     for w in cleaned:
         final.append(w)
-        if len(final) >= 6:
-            tail = [re.sub(r"[^a-z0-9\u0B80-\u0BFF]", "", x["text"].lower()) for x in final[-6:]]
-            if tail[0:2] == tail[2:4] == tail[4:6]:
-                final.pop()
-                final.pop()
+        if len(final) >= 6 and all(not x.get("is_sfx") for x in final[-6:]):
+            tail = [_word_norm(x["text"]) for x in final[-6:]]
+            if all(tail) and tail[0:2] == tail[2:4] == tail[4:6]:
+                if not (final[-1].get("repeat_ok") and final[-2].get("repeat_ok")):
+                    final.pop()
+                    final.pop()
+
+    # Step 4: Guarantee strictly monotonic non-overlapping order and sane single-word durations
+    final.sort(key=lambda x: float(x["start"]))
+    for i, w in enumerate(final):
+        s = max(0.0, float(w["start"]))
+        e = max(s + 0.06, float(w["end"]))
+        if not w.get("is_sfx") and (e - s) > 1.5:
+            e = s + 1.5
+        if i > 0:
+            prev_e = float(final[i - 1]["end"])
+            if s < prev_e:
+                mid = round((s + prev_e) / 2.0, 3)
+                final[i - 1]["end"] = round(max(float(final[i - 1]["start"]) + 0.06, mid), 3)
+                s = float(final[i - 1]["end"])
+                if e <= s:
+                    e = s + 0.10
+        w["start"] = round(s, 3)
+        w["end"] = round(e, 3)
     return final
 
 
 def _detect_audio_windows(wav_path: Path) -> tuple[float, list[tuple[float, float]]]:
-    """Measure real acoustic speech/sound activity windows (20ms RMS envelope)."""
+    """Gunshot/BGM-resistant acoustic activity windows (20ms RMS with percentile-capped threshold)."""
     import wave
     import numpy as np
 
@@ -262,11 +362,13 @@ def _detect_audio_windows(wav_path: Path) -> tuple[float, list[tuple[float, floa
     hop = max(1, int(sr * 0.02))  # 20ms frame
     n = len(sig) // hop
     if n < 2:
-        return dur, [(0.0, round(dur, 2))] if dur > 0 else []
+        return round(dur, 2), [(0.0, round(dur, 2))] if dur > 0 else []
+
     rms = np.sqrt(np.mean(sig[:n * hop].reshape(n, hop) ** 2, axis=1))
-    noise = float(np.percentile(rms, 25))
-    peak = float(np.percentile(rms, 95))
-    thr = max(noise * 2.2, peak * 0.14, 0.010)
+    noise = float(np.percentile(rms, 20))
+    speech_ref = float(np.percentile(rms, 75))
+    # Cap threshold so loud gunshots/screams never suppress quieter spoken Tamil syllables!
+    thr = min(max(noise * 2.0, speech_ref * 0.35, 0.012), max(0.055, noise * 2.5))
     active = rms > thr
 
     segs: list[tuple[float, float]] = []
@@ -278,93 +380,54 @@ def _detect_audio_windows(wav_path: Path) -> tuple[float, list[tuple[float, floa
             in_s = True
             s0 = t
         elif not a and in_s:
-            if segs and s0 - segs[-1][1] < 0.24:
+            if segs and s0 - segs[-1][1] < 0.30:
                 segs[-1] = (segs[-1][0], t)
             else:
                 segs.append((s0, t))
             in_s = False
     if in_s:
         segs.append((s0, dur))
-    segs = [(round(a, 2), round(b, 2)) for a, b in segs if b - a >= 0.18]
-    # Keep prompt compact for very long videos (max 80 windows)
-    if len(segs) > 80:
-        merged: list[tuple[float, float]] = []
-        step = max(2, (len(segs) + 79) // 80)
-        for i in range(0, len(segs), step):
-            grp = segs[i:i + step]
-            merged.append((grp[0][0], grp[-1][1]))
-        segs = merged
-    return round(dur, 2), segs
+
+    padded = [(round(max(0.0, a - 0.06), 2), round(min(dur, b + 0.06), 2)) for a, b in segs if b - a >= 0.16]
+    merged: list[tuple[float, float]] = []
+    for a, b in padded:
+        if merged and a <= merged[-1][1] + 0.05:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+
+    # Keep prompt compact if a chunk still has many short pauses
+    if len(merged) > 60:
+        compact: list[tuple[float, float]] = []
+        step = max(2, (len(merged) + 59) // 60)
+        for i in range(0, len(merged), step):
+            grp = merged[i:i + step]
+            compact.append((grp[0][0], grp[-1][1]))
+        merged = compact
+    return round(dur, 2), merged
 
 
 def _is_sound_cue(text: str) -> bool:
     t = (text or "").strip()
-    return len(t) >= 3 and t.startswith("[") and t.endswith("]")
+    return len(t) >= 3 and bool(re.fullmatch(r"\[[^\[\]]+\]", t))
 
 
-def _transcribe_gemini(wav_path: Path, lang_id: str) -> list[dict[str, Any]]:
-    """Netflix-grade SDH captions locked to real acoustic windows via Gemini 3 Flash."""
-    key = os.environ.get("GEMINI_API_KEY", "")
-    dur, windows = _detect_audio_windows(wav_path)
+def _gemini_model_order() -> list[str]:
+    custom = os.environ.get("GEMINI_MODEL", "").strip()
+    models = list(_DEFAULT_GEMINI_MODELS)
+    if custom:
+        models = [custom] + [m for m in models if m != custom]
+    return models
 
-    # Encode crisp 24kHz 64kbps mono MP3 (~150KB for 20s)
-    mime = "audio/wav"
-    audio_bytes = wav_path.read_bytes()
-    if FFMPEG_BIN:
-        mp3_path = wav_path.with_suffix(".mp3")
-        r = subprocess.run(
-            [FFMPEG_BIN, "-y", "-v", "error", "-i", str(wav_path), "-ac", "1", "-ar", "24000", "-b:a", "64k", str(mp3_path)],
-            capture_output=True,
-        )
-        if r.returncode == 0 and mp3_path.is_file():
-            audio_bytes = mp3_path.read_bytes()
-            mime = "audio/mp3"
 
-    audio_b64 = base64.b64encode(audio_bytes).decode("ascii")
-    lang_label = next((l["label"] for l in SUPPORTED_LANGUAGES if l["id"] == lang_id), lang_id)
-    if lang_id in ("tanglish", "hinglish", "telugish", "manglish", "kannadish"):
-        lang_rule = (
-            f"Write spoken dialogue in natural, accurate {lang_id.capitalize()} "
-            f"(regional words written cleanly in English/Roman letters, English words in normal English spelling)."
-        )
-    elif lang_id == "auto":
-        lang_rule = (
-            "Write spoken dialogue in the exact language spoken (English in English; "
-            "mixed Tamil/Hindi+English as natural casual Roman-script Tanglish/Hinglish)."
-        )
-    else:
-        lang_rule = f"Write spoken dialogue accurately in {lang_label}."
-
-    win_lines = "\n".join(f"W{i + 1}: {s:.2f}s - {e:.2f}s" for i, (s, e) in enumerate(windows))
-    use_windows = 0 < len(windows) <= 80
-
-    if use_windows:
-        prompt = (
-            f"You are a Netflix SDH subtitle editor and native Tamil/English speaker.\n"
-            f"Total audio duration: {dur:.2f}s.\n"
-            f"These are the EXACT real acoustic sound/voice windows detected in the waveform:\n"
-            f"{win_lines}\n\n"
-            f"For EACH window that has speech or a noticeable non-speech sound:\n"
-            f"- {lang_rule}\n"
-            f"- If a window has ONLY a non-speech sound (no words), label it in square brackets like Netflix SDH: "
-            f"[laughter], [gunshots], [music], [explosion], [screaming], [cheering], [sigh], [gasp], [footsteps], [reload], [beep], [applause].\n"
-            f"- If speech and a clear sound occur together in a window, write the spoken text and keep the cue separate if needed (e.g. text='...' and sound='[laughter]' or omitted).\n"
-            f"- Do NOT invent words for pure noise/silence — skip empty windows.\n"
-            f"- CRITICAL: Only emit text that is ACTUALLY heard inside that exact window timestamp.\n"
-            f"Return ONLY a JSON array of objects:\n"
-            f'[{{"win": 1, "start": 0.00, "end": 1.42, "text": "exact words or [sound]"}}]'
-        )
-    else:
-        prompt = (
-            f"You are a Netflix SDH subtitle editor and native Tamil/English speaker.\n"
-            f"Total audio duration: {dur:.2f}s.\n"
-            f"{lang_rule}\n"
-            f"Include Netflix-style sound descriptions in square brackets for prominent non-speech sounds "
-            f"like [laughter], [gunshots], [music], [explosion], [sigh], [gasp], [cheering].\n"
-            f"Return ONLY JSON array: "
-            f'[{{"start": 0.12, "end": 1.45, "text": "exact words or [sound]"}}]'
-        )
-
+def _call_gemini_json(
+    prompt: str,
+    audio_b64: str,
+    mime: str,
+    key: str,
+    preferred_model: Optional[str] = None,
+    timeout_sec: float = 20.0,
+) -> tuple[Any, str]:
     payload = {
         "contents": [{
             "parts": [
@@ -377,94 +440,366 @@ def _transcribe_gemini(wav_path: Path, lang_id: str) -> list[dict[str, Any]]:
             "responseMimeType": "application/json",
         },
     }
-    resp = None
+    models = _gemini_model_order()
+    if preferred_model and preferred_model in models:
+        models = [preferred_model] + [m for m in models if m != preferred_model]
+
     last_err = ""
-    for model_name in ("gemini-3-flash-preview", "gemini-3.5-flash", "gemini-flash-latest", "gemini-3.5-flash-lite"):
+    for model_name in models:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={key}"
-        for _attempt in range(2):
+        try:
+            resp = _HTTP_CLIENT.post(url, json=payload, timeout=timeout_sec)
+        except httpx.HTTPError as net_exc:
+            # Fail over immediately to next healthy model instead of stalling
+            last_err = f"{model_name} network: {net_exc}"
+            continue
+
+        if resp.status_code < 400:
             try:
-                resp = _HTTP_CLIENT.post(url, json=payload, timeout=90.0)
-                break
-            except httpx.HTTPError as net_exc:
-                last_err = f"{model_name} network: {net_exc}"
-                resp = None
-        if resp is not None and resp.status_code < 400:
-            break
-        if resp is not None:
-            last_err = f"{model_name} ({resp.status_code}): {resp.text[:200]}"
-    if resp is None or resp.status_code >= 400:
-        raise RuntimeError(f"Gemini API error: {last_err}")
+                raw = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+                raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.S).strip()
+                return json.loads(raw), model_name
+            except Exception as parse_exc:
+                last_err = f"{model_name} JSON parse: {parse_exc}"
+                continue
+        last_err = f"{model_name} ({resp.status_code}): {resp.text[:220]}"
+    raise RuntimeError(f"Gemini API error: {last_err}")
 
-    raw = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
-    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.S).strip()
-    parsed = json.loads(raw)
-    items = parsed.get("words", parsed) if isinstance(parsed, dict) else parsed
 
+def _encode_audio_mp3(wav_path: Path) -> tuple[bytes, str]:
+    if FFMPEG_BIN:
+        mp3_path = wav_path.with_suffix(".mp3")
+        r = subprocess.run(
+            [FFMPEG_BIN, "-nostdin", "-y", "-v", "error", "-i", str(wav_path),
+             "-ac", "1", "-ar", "24000", "-b:a", "64k", str(mp3_path)],
+            capture_output=True, timeout=60,
+        )
+        if r.returncode == 0 and mp3_path.is_file():
+            return mp3_path.read_bytes(), "audio/mp3"
+    return wav_path.read_bytes(), "audio/wav"
+
+
+def _lang_rule_for(lang_id: str) -> str:
+    lang_label = next((l["label"] for l in SUPPORTED_LANGUAGES if l["id"] == lang_id), lang_id)
+    if lang_id in ("tanglish", "hinglish", "telugish", "manglish", "kannadish"):
+        return (
+            f"STRICT OUTPUT SCRIPT: Write ALL spoken dialogue in English/Roman letters (A-Z) ONLY as natural casual {lang_id.capitalize()}. "
+            f"NEVER output Tamil/Hindi/Telugu/Malayalam/Kannada Unicode script (e.g. write 'inime iruppaannu nambittu irukkeenga', NOT 'இனிமே இருப்பான்னு நம்பிட்டு இருக்கீங்க'; "
+            f"keep English words like 'bro', 'bot', 'live', 'game', 'help', 'sorry' in normal English spelling)."
+        )
+    if lang_id == "auto":
+        return (
+            "Write spoken dialogue in the exact language spoken (English in English; "
+            "mixed Tamil/Hindi/Telugu/Malayalam/Kannada + English as natural casual Roman-script A-Z Tanglish/Hinglish)."
+        )
+    return f"Write spoken dialogue accurately in {lang_label}."
+
+
+def _cues_to_words(
+    cues: list[dict[str, Any]],
+    windows: list[tuple[float, float]],
+    dur: float,
+    offset: float = 0.0,
+) -> list[dict[str, Any]]:
+    use_windows = 0 < len(windows) <= 60
     words: list[dict[str, Any]] = []
-    for it in items:
+    for it in cues:
+        if not isinstance(it, dict):
+            continue
         txt = str(it.get("text") or "").strip()
         if not txt:
             continue
-        # Strictly lock timestamps inside the REAL measured acoustic window!
+        repeat_ok = bool(it.get("repeat_ok", False))
+
         win_idx = it.get("win")
+        ms = it.get("start")
+        me = it.get("end")
         if use_windows and isinstance(win_idx, int) and 1 <= win_idx <= len(windows):
             ws, we = windows[win_idx - 1]
-            s = ws
-            e = we
-            # Allow tighter sub-range from model only if it lies strictly inside [ws, we]
-            ms = it.get("start")
-            me = it.get("end")
+            s, e = ws, we
             if ms is not None and me is not None:
                 try:
                     ms_f, me_f = float(ms), float(me)
-                    if ws <= ms_f < me_f <= we + 0.05 and (me_f - ms_f) >= 0.16:
-                        s, e = ms_f, min(we, me_f)
+                    if ws - 0.15 <= ms_f < me_f <= we + 0.15 and (me_f - ms_f) >= 0.12:
+                        s = max(ws, ms_f)
+                        e = min(we, me_f)
                 except Exception:
                     pass
         else:
-            s = max(0.0, float(it.get("start") or 0.0))
-            e = max(s + 0.16, min(dur if dur > 0 else s + 2.0, float(it.get("end") or s + 0.4)))
+            try:
+                s = max(0.0, float(ms or 0.0))
+                e = max(s + 0.14, min(dur if dur > 0 else s + 2.0, float(me or s + 0.5)))
+            except Exception:
+                continue
 
         if _is_sound_cue(txt):
             words.append({
                 "id": uuid.uuid4().hex[:8],
                 "text": txt,
-                "start": round(s, 3),
-                "end": round(max(s + 0.35, e), 3),
+                "start": round(offset + s, 3),
+                "end": round(offset + max(s + 0.25, e), 3),
                 "is_sfx": True,
             })
-        else:
-            # Split embedded [sound] cues cleanly from spoken dialogue
-            parts = re.split(r"(\[[^\]]+\])", txt)
-            non_empty = [p.strip() for p in parts if p.strip()]
-            total_chars = max(1, sum(len(p) for p in non_empty))
-            cur = s
-            for p_idx, part in enumerate(non_empty):
-                share = (e - s) * (len(part) / total_chars)
-                pe = e if p_idx == len(non_empty) - 1 else min(e, cur + max(0.14, share))
-                if _is_sound_cue(part):
-                    words.append({
-                        "id": uuid.uuid4().hex[:8],
-                        "text": part,
-                        "start": round(cur, 3),
-                        "end": round(max(cur + 0.25, pe), 3),
-                        "is_sfx": True,
-                    })
-                else:
-                    words.extend(_spread_segment_words(part, cur, pe))
-                cur = pe
+            continue
 
-    # Guarantee strictly monotonic non-overlapping order
-    words.sort(key=lambda w: float(w["start"]))
-    for i in range(1, len(words)):
-        prev_e = float(words[i - 1]["end"])
-        if float(words[i]["start"]) < prev_e:
-            mid = round((float(words[i]["start"]) + prev_e) / 2.0, 3)
-            words[i - 1]["end"] = max(float(words[i - 1]["start"]) + 0.06, mid)
-            words[i]["start"] = words[i - 1]["end"]
-            if float(words[i]["end"]) <= float(words[i]["start"]):
-                words[i]["end"] = round(float(words[i]["start"]) + 0.12, 3)
+        # Prefer model-provided word timestamps when valid & inside [s-0.1, e+0.1]
+        raw_words = it.get("words")
+        if isinstance(raw_words, list) and raw_words:
+            valid_sub: list[dict[str, Any]] = []
+            for rw in raw_words:
+                if not isinstance(rw, dict):
+                    continue
+                rt = str(rw.get("text") or "").strip()
+                if not rt:
+                    continue
+                try:
+                    rs = max(s, float(rw.get("start")))
+                    re_t = min(e, max(rs + 0.06, float(rw.get("end"))))
+                except Exception:
+                    valid_sub = []
+                    break
+                valid_sub.append({
+                    "id": uuid.uuid4().hex[:8],
+                    "text": rt,
+                    "start": round(offset + rs, 3),
+                    "end": round(offset + re_t, 3),
+                    **({"is_sfx": True} if _is_sound_cue(rt) else {}),
+                    **({"repeat_ok": True} if repeat_ok else {}),
+                })
+            if valid_sub:
+                words.extend(valid_sub)
+                continue
+
+        # Split embedded [sound] cues cleanly from spoken dialogue
+        parts = re.split(r"(\[[^\]]+\])", txt)
+        non_empty = [p.strip() for p in parts if p.strip()]
+        total_chars = max(1, sum(len(p) for p in non_empty))
+        cur = s
+        for p_idx, part in enumerate(non_empty):
+            share = (e - s) * (len(part) / total_chars)
+            pe = e if p_idx == len(non_empty) - 1 else min(e, cur + max(0.14, share))
+            if _is_sound_cue(part):
+                words.append({
+                    "id": uuid.uuid4().hex[:8],
+                    "text": part,
+                    "start": round(offset + cur, 3),
+                    "end": round(offset + max(cur + 0.22, pe), 3),
+                    "is_sfx": True,
+                })
+            else:
+                spread = _spread_segment_words(part, offset + cur, offset + pe)
+                if repeat_ok:
+                    for w_obj in spread:
+                        w_obj["repeat_ok"] = True
+                words.extend(spread)
+            cur = pe
     return words
+
+
+def _claude_polish_words(words: list[dict[str, Any]], lang_id: str, context: str = "") -> tuple[list[dict[str, Any]], bool]:
+    """Optional Pass 3 text refinement via latest Claude model when ANTHROPIC_API_KEY is configured."""
+    api_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+    if not api_key or not words:
+        return words, False
+
+    model = os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-4-5").strip()
+    lang_rule = _lang_rule_for(lang_id)
+    compact = [
+        {"i": i, "text": w["text"], "start": w["start"], "end": w["end"], "is_sfx": bool(w.get("is_sfx"))}
+        for i, w in enumerate(words)
+    ]
+    prompt = (
+        f"You are a senior native subtitle proofreader.\n"
+        f"Video context: {context or 'short video clip'}\n"
+        f"{lang_rule}\n"
+        f"Review these word tokens in order:\n"
+        f"- Fix clear typos, inconsistent Tanglish/Roman spelling, and misheard loanwords.\n"
+        f"- Keep [sound] cues intact as-is.\n"
+        f"- Check consecutive repeated words: only remove an obvious accidental duplicate (set text=\"\"), "
+        f"keep genuine intentional repeats.\n"
+        f"- Do NOT invent new sentences or change word count except clearing an accidental duplicate.\n"
+        f"Return ONLY a JSON array of the exact same length ({len(compact)} items): "
+        f'[{{"i": 0, "text": "corrected"}}]\n'
+        f"{json.dumps(compact, ensure_ascii=False)}"
+    )
+    try:
+        resp = _HTTP_CLIENT.post(
+            "https://api.anthropic.com/v1/messages",
+            headers={
+                "x-api-key": api_key,
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+            },
+            json={
+                "model": model,
+                "max_tokens": 2048,
+                "temperature": 0.0,
+                "messages": [{"role": "user", "content": prompt}],
+            },
+            timeout=35.0,
+        )
+        if resp.status_code >= 400:
+            return words, False
+        blocks = resp.json().get("content") or []
+        raw = "".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
+        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.S).strip()
+        parsed = json.loads(raw)
+        if not isinstance(parsed, list) or len(parsed) != len(words):
+            return words, False
+        out: list[dict[str, Any]] = []
+        for w_obj, patch in zip(words, parsed):
+            if not isinstance(patch, dict):
+                out.append(w_obj)
+                continue
+            nt = str(patch.get("text") if patch.get("text") is not None else w_obj["text"]).strip()
+            if not nt:
+                continue  # removed accidental duplicate
+            out.append({**w_obj, "text": nt, "is_sfx": _is_sound_cue(nt)})
+        return out or words, True
+    except Exception:
+        return words, False
+
+
+def _transcribe_gemini_chunk(
+    wav_path: Path,
+    lang_id: str,
+    key: str,
+    two_pass: bool = True,
+    offset: float = 0.0,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    dur, windows = _detect_audio_windows(wav_path)
+    audio_bytes, mime = _encode_audio_mp3(wav_path)
+    audio_b64 = base64.b64encode(audio_bytes).decode("ascii")
+    lang_rule = _lang_rule_for(lang_id)
+
+    win_lines = "\n".join(f"W{i + 1}: {s:.2f}s - {e:.2f}s" for i, (s, e) in enumerate(windows))
+    use_windows = 0 < len(windows) <= 60
+    win_block = (
+        f"Real acoustic activity windows detected from the waveform:\n{win_lines}\n\n"
+        if use_windows else ""
+    )
+
+    p1_prompt = (
+        f"You are a Netflix SDH subtitle editor and native Tamil/English speaker.\n"
+        f"Audio chunk duration: {dur:.2f}s.\n"
+        f"{win_block}"
+        f"STEP 1 — Understand full context first (gaming chat, meme clip, vlog, tutorial, music?).\n"
+        f"STEP 2 — Transcribe EVERY distinct spoken phrase or prominent SFX on-time:\n"
+        f"- {lang_rule}\n"
+        f"- Split multiple phrases/speakers inside one acoustic window into separate short cues with tight start/end times.\n"
+        f"- Pure non-speech sounds use brackets: [laughter], [gunshots], [music], [explosion], [screaming], [cheering], [sigh], [whoosh], [reload].\n"
+        f"- ANTI-HALLUCINATION: NEVER loop or repeat the same word when unsure or during gunfire/music/silence. Skip empty noise.\n"
+        f"- If speaker GENUINELY repeats a word intentionally (e.g. 'no no', 'vaa vaa', 'wait wait'), keep it and set \"repeat_ok\":true.\n"
+        f"- NEVER output standalone punctuation like ',' or '.'.\n"
+        f'Return ONLY JSON: {{"context":"1-line","cues":[{{"win":1,"start":0.00,"end":1.40,"text":"words or [SFX]","repeat_ok":false}}]}}'
+    )
+
+    p1_data, model_used = _call_gemini_json(p1_prompt, audio_b64, mime, key, timeout_sec=20.0)
+    if isinstance(p1_data, dict):
+        context = str(p1_data.get("context") or "").strip()
+        p1_cues = p1_data.get("cues") or p1_data.get("words") or p1_data.get("segments") or []
+    elif isinstance(p1_data, list):
+        context = ""
+        p1_cues = p1_data
+    else:
+        context = ""
+        p1_cues = []
+
+    best_cues = p1_cues
+    passes_used = 1
+
+    # Pass 2: Re-listen to the audio with Pass 1 draft to catch misheard words, repeats, and timing drift
+    if two_pass and p1_cues:
+        draft_compact = [
+            {
+                "win": c.get("win"),
+                "start": c.get("start"),
+                "end": c.get("end"),
+                "text": c.get("text"),
+                "repeat_ok": bool(c.get("repeat_ok", False)),
+            }
+            for c in p1_cues if isinstance(c, dict)
+        ]
+        p2_prompt = (
+            f"You are a senior native subtitle QA editor doing a SECOND pass on this {dur:.2f}s audio.\n"
+            f"Context: {context or 'short video clip'}\n"
+            f"{win_block}"
+            f"Pass 1 draft:\n{json.dumps(draft_compact, ensure_ascii=False)}\n\n"
+            f"Re-listen closely and FIX:\n"
+            f"1. Misheard words — {lang_rule}\n"
+            f"2. REPEATED WORD AUDIT — check EVERY repeated word (inside a cue or across cues): keep with \"repeat_ok\":true ONLY if truly spoken twice; otherwise replace with the REAL spoken word or remove the duplicate.\n"
+            f"3. ON-TIME SYNC — tighten start/end so every cue appears strictly when spoken.\n"
+            f"4. Fill missed clear dialogue; keep pure SFX as [gunshots]/[music]/[screaming]. No standalone punctuation.\n"
+            f'Return ONLY JSON: {{"context":"1-line","cues":[{{"win":1,"start":0.00,"end":1.40,"text":"verified or [SFX]","repeat_ok":false}}]}}'
+        )
+        try:
+            p2_data, model_p2 = _call_gemini_json(
+                p2_prompt, audio_b64, mime, key, preferred_model=model_used, timeout_sec=18.0
+            )
+            if isinstance(p2_data, dict):
+                p2_cues = p2_data.get("cues") or p2_data.get("words") or p2_data.get("segments") or []
+                if p2_data.get("context"):
+                    context = str(p2_data["context"]).strip()
+            elif isinstance(p2_data, list):
+                p2_cues = p2_data
+            else:
+                p2_cues = []
+            # Sanity guard: never accept an empty/collapsed Pass 2 that drops >60% of real Pass 1 cues
+            if p2_cues and len(p2_cues) >= max(1, int(len(p1_cues) * 0.4)):
+                best_cues = p2_cues
+                passes_used = 2
+                model_used = model_p2
+        except Exception:
+            pass  # Gracefully keep Pass 1 if Pass 2 times out or fails
+
+    words = _cues_to_words(best_cues, windows, dur, offset=offset)
+    meta = {"model": model_used, "passes": passes_used, "context": context}
+    return words, meta
+
+
+def _transcribe_gemini(media_path: Path, lang_id: str, two_pass: bool = True) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    key = os.environ.get("GEMINI_API_KEY", "")
+    total_dur = _probe_audio_duration(media_path)
+
+    # Single-shot for clips <= 75s (fastest, full end-to-end context)
+    if total_dur <= 75.0:
+        with tempfile.TemporaryDirectory() as td:
+            wav_path = Path(td) / "audio.wav"
+            _extract_wav_16k(media_path, wav_path, clean_voice=True)
+            return _transcribe_gemini_chunk(wav_path, lang_id, key, two_pass=two_pass, offset=0.0)
+
+    # Chunked overlapping transcription for longer videos (60s window, 2s overlap)
+    chunk_len = 60.0
+    overlap = 2.0
+    stride = chunk_len - overlap
+    all_words: list[dict[str, Any]] = []
+    meta_out: dict[str, Any] = {"model": "", "passes": 1, "context": "", "chunks": 0}
+    start = 0.0
+    idx = 0
+    while start < total_dur:
+        dur_c = min(chunk_len, total_dur - start)
+        if dur_c < 0.35:
+            break
+        with tempfile.TemporaryDirectory() as td:
+            wav_path = Path(td) / f"chunk_{idx}.wav"
+            _extract_wav_16k(media_path, wav_path, clean_voice=True, start_sec=start, duration_sec=dur_c)
+            cw, cm = _transcribe_gemini_chunk(wav_path, lang_id, key, two_pass=two_pass, offset=start)
+        keep_from = 0.0 if idx == 0 else (start + overlap * 0.5)
+        keep_to = total_dur + 1.0 if (start + dur_c >= total_dur - 0.1) else (start + chunk_len - overlap * 0.5)
+        for w in cw:
+            mid = (float(w["start"]) + float(w["end"])) * 0.5
+            if keep_from <= mid < keep_to:
+                all_words.append(w)
+        meta_out["model"] = cm.get("model") or meta_out["model"]
+        meta_out["passes"] = max(meta_out["passes"], int(cm.get("passes") or 1))
+        if not meta_out["context"] and cm.get("context"):
+            meta_out["context"] = cm["context"]
+        meta_out["chunks"] += 1
+        if start + dur_c >= total_dur - 0.05:
+            break
+        start += stride
+        idx += 1
+    return all_words, meta_out
 
 
 def _transcribe_api(wav_path: Path, provider: str, whisper_lang: Optional[str]) -> list[dict[str, Any]]:
@@ -491,7 +826,7 @@ def _transcribe_api(wav_path: Path, provider: str, whisper_lang: Optional[str]) 
             headers={"Authorization": f"Bearer {key}"},
             data=data,
             files={"file": (wav_path.name, f, "audio/wav")},
-            timeout=300.0,
+            timeout=180.0,
         )
     if resp.status_code >= 400:
         raise RuntimeError(f"{provider} API error ({resp.status_code}): {resp.text[:200]}")
@@ -519,7 +854,7 @@ _FW_MODELS: dict[str, Any] = {}
 
 
 def _load_audio_f32(wav_path: Path):
-    """Read 16kHz mono PCM16 WAV into a float32 numpy array (bypasses PyAV completely)."""
+    """Read mono PCM16 WAV into a float32 numpy array (bypasses PyAV completely)."""
     import wave
     import numpy as np
 
@@ -534,7 +869,6 @@ def _pick_local_model(requested: Optional[str]) -> str:
         return env_model
     if requested and requested not in ("", "default"):
         return requested
-    # Prefer large-v3-turbo if cached locally for maximum Tamil/English/Tanglish accuracy
     turbo_cache = Path.home() / ".cache" / "huggingface" / "hub" / "models--mobiuslabsgmbh--faster-whisper-large-v3-turbo"
     if turbo_cache.is_dir():
         return "turbo"
@@ -582,7 +916,6 @@ def _transcribe_local(wav_path: Path, whisper_lang: Optional[str], model_size: O
         seg_text = (seg.text or "").strip()
         if not seg_text:
             continue
-        # Reject low-confidence hallucinated segments
         if seg.avg_logprob < -1.05 and seg.no_speech_prob > 0.55:
             continue
         if seg_text.lower().strip(" .!,") in _HALLUCINATION_PHRASES:
@@ -603,28 +936,37 @@ def _transcribe_local(wav_path: Path, whisper_lang: Optional[str], model_size: O
 
 
 def _spread_segment_words(text: str, start: float, end: float) -> list[dict[str, Any]]:
-    tokens = [t for t in text.strip().split() if t]
+    raw_tokens = [t for t in text.strip().split() if t]
+    # Merge standalone punctuation onto previous word instead of making orphan tokens!
+    tokens: list[str] = []
+    for tok in raw_tokens:
+        if _PURE_PUNCT_RE.match(tok):
+            if tokens:
+                tokens[-1] += tok
+            continue
+        tokens.append(tok)
     if not tokens:
         return []
-    dur = max(0.2, end - start)
-    total_chars = max(1, sum(len(t) for t in tokens))
+    dur = max(0.14, end - start)
+    total_chars = max(1, sum(max(1, len(_word_norm(t))) for t in tokens))
     cur = start
     out: list[dict[str, Any]] = []
     for idx, tok in enumerate(tokens):
-        share = dur * (len(tok) / total_chars)
+        weight = max(1, len(_word_norm(tok)))
+        share = dur * (weight / total_chars)
         w_end = end if idx == len(tokens) - 1 else min(end, cur + max(0.06, share))
         out.append({
             "id": uuid.uuid4().hex[:8],
             "text": tok,
             "start": round(cur, 3),
-            "end": round(max(cur + 0.05, w_end), 3),
+            "end": round(max(cur + 0.06, w_end), 3),
         })
         cur = w_end
     return out
 
 
 def _polish_romanized_with_llm(words: list[dict[str, Any]], lang_id: str) -> list[dict[str, Any]]:
-    """Optionally polish Roman transliteration (e.g. natural Tanglish) using Gemini or Groq."""
+    """Polish Roman transliteration (e.g. natural Tanglish) using Gemini or Groq."""
     gemini_key = os.environ.get("GEMINI_API_KEY")
     groq_key = os.environ.get("GROQ_API_KEY")
     if not (gemini_key or groq_key) or not words:
@@ -642,7 +984,7 @@ def _polish_romanized_with_llm(words: list[dict[str, Any]], lang_id: str) -> lis
         )
         try:
             if groq_key:
-                resp = httpx.post(
+                resp = _HTTP_CLIENT.post(
                     "https://api.groq.com/openai/v1/chat/completions",
                     headers={"Authorization": f"Bearer {groq_key}"},
                     json={
@@ -654,10 +996,10 @@ def _polish_romanized_with_llm(words: list[dict[str, Any]], lang_id: str) -> lis
                 )
                 content = resp.json()["choices"][0]["message"]["content"].strip()
             else:
-                resp = httpx.post(
-                    f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent?key={gemini_key}",
-                    json={"contents": [{"parts": [{"text": prompt}]}]},
-                    timeout=30.0,
+                resp = _HTTP_CLIENT.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.6-flash:generateContent?key={gemini_key}",
+                    json={"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"temperature": 0.0}},
+                    timeout=18.0,
                 )
                 content = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
 
@@ -672,7 +1014,12 @@ def _polish_romanized_with_llm(words: list[dict[str, Any]], lang_id: str) -> lis
     return words
 
 
-def transcribe_media(media_path: Path, lang_id: str = "auto", model_size: Optional[str] = None) -> dict[str, Any]:
+def transcribe_media(
+    media_path: Path,
+    lang_id: str = "auto",
+    model_size: Optional[str] = None,
+    two_pass: bool = True,
+) -> dict[str, Any]:
     lang_cfg = next((l for l in SUPPORTED_LANGUAGES if l["id"] == lang_id), SUPPORTED_LANGUAGES[0])
     engines = available_engines()
 
@@ -690,23 +1037,47 @@ def transcribe_media(media_path: Path, lang_id: str = "auto", model_size: Option
             "set GEMINI_API_KEY / GROQ_API_KEY / OPENAI_API_KEY, or import an .srt file."
         )
 
-    with tempfile.TemporaryDirectory() as td:
-        wav_path = Path(td) / "audio.wav"
-        _extract_wav_16k(media_path, wav_path, clean_voice=True)
-        if engine == "gemini":
-            words = _transcribe_gemini(wav_path, lang_id)
-        elif engine in ("groq", "openai"):
-            words = _transcribe_api(wav_path, engine, lang_cfg["whisper"])
-        else:
-            words = _transcribe_local(wav_path, lang_cfg["whisper"], model_size=model_size)
+    meta: dict[str, Any] = {"passes": 1, "model": engine, "context": "", "claude_polished": False}
+    if engine == "gemini":
+        words, g_meta = _transcribe_gemini(media_path, lang_id, two_pass=two_pass)
+        meta.update(g_meta)
+    else:
+        with tempfile.TemporaryDirectory() as td:
+            wav_path = Path(td) / "audio.wav"
+            _extract_wav_16k(media_path, wav_path, clean_voice=True)
+            if engine in ("groq", "openai"):
+                words = _transcribe_api(wav_path, engine, lang_cfg["whisper"])
+            else:
+                words = _transcribe_local(wav_path, lang_cfg["whisper"], model_size=model_size)
 
-    if engine != "gemini" and lang_cfg["romanize"] and words:
-        for w in words:
-            w["text"] = romanize_word(w["text"], lang_id)
-        words = _polish_romanized_with_llm(words, lang_id)
+    if lang_cfg["romanize"] and words:
+        has_native_script = any(
+            not w.get("is_sfx") and any("\u0900" <= c <= "\u0DFF" for c in (w.get("text") or ""))
+            for w in words
+        )
+        if engine != "gemini" or has_native_script:
+            for w in words:
+                if not w.get("is_sfx"):
+                    w["text"] = romanize_word(w["text"], lang_id)
+            words = _polish_romanized_with_llm(words, lang_id)
 
     words = _clean_words(words)
-    return {"words": words, "engine": engine, "language": lang_id}
+
+    if engines["claude"] and words:
+        words, used_claude = _claude_polish_words(words, lang_id, context=meta.get("context", ""))
+        if used_claude:
+            meta["claude_polished"] = True
+            words = _clean_words(words)
+
+    return {
+        "words": words,
+        "engine": engine,
+        "language": lang_id,
+        "model": meta.get("model", engine),
+        "passes": meta.get("passes", 1),
+        "context": meta.get("context", ""),
+        "claude_polished": meta.get("claude_polished", False),
+    }
 
 
 def parse_srt_or_vtt(raw_text: str) -> list[dict[str, Any]]:
@@ -741,4 +1112,4 @@ def parse_srt_or_vtt(raw_text: str) -> list[dict[str, Any]]:
         cue_text = " ".join(re.sub(r"<[^>]+>", "", ln) for ln in lines[ts_idx + 1:]).strip()
         if cue_text and end > start:
             words.extend(_spread_segment_words(cue_text, start, end))
-    return words
+    return _clean_words(words)

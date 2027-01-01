@@ -183,16 +183,32 @@ def _emit_export(job_id: str, payload: dict[str, Any]) -> None:
         loop.call_soon_threadsafe(_put)
 
 
+MAX_UPLOAD_MB = max(10, int(os.environ.get("MAX_UPLOAD_MB", "250")))
+_JOB_TTL_SEC = 3600.0
+
+
+def _prune_old_jobs() -> None:
+    now = time.time()
+    with _lock:
+        stale = [
+            jid for jid, j in _export_jobs.items()
+            if j.get("status") in ("done", "error") and (now - float(j.get("created_at") or now)) > _JOB_TTL_SEC
+        ]
+        for jid in stale:
+            _export_jobs.pop(jid, None)
+            _export_subs.pop(jid, None)
+
+
 def _compute_waveform_peaks(media_path: Path, buckets: int = 180) -> list[float]:
     if not FFMPEG_BIN:
         return [0.25] * buckets
     cmd = [
-        FFMPEG_BIN, "-v", "error",
+        FFMPEG_BIN, "-nostdin", "-v", "error",
         "-i", str(media_path),
         "-vn", "-ac", "1", "-ar", "2000",
         "-f", "s16le", "-",
     ]
-    res = subprocess.run(cmd, capture_output=True)
+    res = subprocess.run(cmd, capture_output=True, timeout=60)
     raw = res.stdout or b""
     total_samples = len(raw) // 2
     if total_samples < buckets:
@@ -221,6 +237,7 @@ class TranscribeRequest(BaseModel):
     media_id: str
     language: str = "auto"
     model_size: Optional[str] = None
+    two_pass: bool = True
 
 
 class ImportSrtRequest(BaseModel):
@@ -293,13 +310,18 @@ async def upload_media(file: UploadFile = File(...)):
     media_id = uuid.uuid4().hex[:12]
     dest = UPLOADS_DIR / f"{media_id}{ext}"
     size = 0
+    max_bytes = MAX_UPLOAD_MB * 1024 * 1024
     with dest.open("wb") as out:
         while True:
             chunk = await file.read(1024 * 1024)
             if not chunk:
                 break
-            out.write(chunk)
             size += len(chunk)
+            if size > max_bytes:
+                out.close()
+                dest.unlink(missing_ok=True)
+                raise HTTPException(status_code=413, detail=f"File exceeds {MAX_UPLOAD_MB} MB limit.")
+            out.write(chunk)
 
     if size == 0:
         dest.unlink(missing_ok=True)
@@ -481,6 +503,7 @@ async def transcribe(req: TranscribeRequest):
             Path(rec["path"]),
             req.language,
             req.model_size,
+            req.two_pass,
         )
         # Auto-write synced .srt file right next to the project metadata
         words = result.get("words") or []
@@ -570,9 +593,10 @@ def start_enhance(req: EnhanceRequest):
     if not rec.get("has_video", True):
         raise HTTPException(status_code=400, detail="Enhance requires a video file.")
 
+    _prune_old_jobs()
     job_id = f"enh_{uuid.uuid4().hex[:8]}"
     out_file = EXPORTS_DIR / f"caption-da_{job_id}.mp4"
-    job = {"id": job_id, "status": "rendering", "progress": 0.0, "phase": "Queued…", "error": None, "url": None}
+    job = {"id": job_id, "status": "rendering", "progress": 0.0, "phase": "Queued…", "error": None, "url": None, "created_at": time.time()}
     with _lock:
         _export_jobs[job_id] = job
 
@@ -613,9 +637,10 @@ def start_export_mp4(req: ExportMp4Request):
     if not rec:
         raise HTTPException(status_code=404, detail="Media not found.")
 
+    _prune_old_jobs()
     job_id = uuid.uuid4().hex[:10]
     out_file = EXPORTS_DIR / f"caption-da_{job_id}.mp4"
-    job = {"id": job_id, "status": "rendering", "progress": 0.0, "phase": "Queued…", "error": None, "url": None}
+    job = {"id": job_id, "status": "rendering", "progress": 0.0, "phase": "Queued…", "error": None, "url": None, "created_at": time.time()}
     with _lock:
         _export_jobs[job_id] = job
 
@@ -633,6 +658,7 @@ def start_export_mp4(req: ExportMp4Request):
                 media_path=Path(rec["path"]),
                 out_path=out_file,
                 has_video=bool(rec.get("has_video", True)),
+                has_audio=bool(rec.get("has_audio", True)),
                 duration=float(rec.get("duration") or 0.0),
                 words=req.words,
                 cuts=req.cuts,
@@ -656,6 +682,15 @@ def start_export_mp4(req: ExportMp4Request):
 
     _executor.submit(_run)
     return {"job": job}
+
+
+@app.get("/api/export/{job_id}")
+def get_export_status(job_id: str):
+    with _lock:
+        job = _export_jobs.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    return job
 
 
 @app.get("/api/export/{job_id}/events")

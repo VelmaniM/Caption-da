@@ -39,6 +39,12 @@
     upscale_4k: true,
   };
 
+  function escHtml(s) {
+    return String(s ?? "").replace(/[&<>"']/g, (ch) => (
+      { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]
+    ));
+  }
+
   const state = {
     page: "home",
     projectId: null,
@@ -70,15 +76,29 @@
     activeWordIdx: -1,
     activeGroupRef: null,
     editingGroup: null,
+    editingWordIds: null,
     editingNewSpan: null,
     selectedBlockKey: null,
     saveTimer: null,
+    groupsDirty: true,
+    groupsCache: [],
+    groupsCacheWpl: -1,
+    renderDirty: true,
+    lastDrawKey: "",
+    styleVer: 0,
   };
+
+  function markWordsDirty() {
+    state.groupsDirty = true;
+    state.renderDirty = true;
+  }
 
   function loadPrefs() {
     try { return JSON.parse(localStorage.getItem("caption_da_style") || "{}"); } catch { return {}; }
   }
   function savePrefs() {
+    state.styleVer += 1;
+    state.renderDirty = true;
     try { localStorage.setItem("caption_da_style", JSON.stringify(state.style)); } catch {}
     scheduleSessionSave();
   }
@@ -191,13 +211,14 @@
     state.projects.forEach((p) => {
       const card = document.createElement("div");
       card.className = `proj-card ${p.id === state.projectId ? "active" : ""}`;
+      const safeName = escHtml(p.name || "Project");
       card.innerHTML = `
         <div class="proj-top">
-          <span class="proj-name" title="${p.name.replace(/"/g, "&quot;")}">${p.name}</span>
+          <span class="proj-name" title="${safeName}">${safeName}</span>
           <button type="button" class="proj-del" title="Delete project">✕</button>
         </div>
         <div class="proj-meta">
-          <span class="proj-badge">${p.aspect || "9:16"}</span>
+          <span class="proj-badge">${escHtml(p.aspect || "9:16")}</span>
           <span>${fmtTime(p.duration)}</span>
           <span>${p.words_count || 0}w</span>
         </div>
@@ -222,6 +243,7 @@
       state.media = data.media;
       state.words = Array.isArray(proj.words) ? proj.words : [];
       state.cuts = Array.isArray(proj.cuts) ? proj.cuts : [];
+      markWordsDirty();
       state.aspect = proj.aspect || (data.media.has_video && data.media.width > data.media.height ? "16:9" : "9:16");
       state.trimStyle = proj.trimStyle || "natural";
       state.language = proj.language || "tanglish";
@@ -248,6 +270,7 @@
         state.media = null;
         state.words = [];
         state.cuts = [];
+        markWordsDirty();
         $("mediaEl").removeAttribute("src");
         $("newBtn").classList.add("hidden");
       }
@@ -272,6 +295,7 @@
     state.future.push(JSON.stringify({ words: state.words, cuts: state.cuts }));
     const snap = JSON.parse(state.history.pop());
     state.words = snap.words || []; state.cuts = snap.cuts || [];
+    markWordsDirty();
     syncUndoBtns(); renderWordList(); renderCutList(); renderTimeline(); scheduleSessionSave();
   }
   function redo() {
@@ -279,6 +303,7 @@
     state.history.push(JSON.stringify({ words: state.words, cuts: state.cuts }));
     const snap = JSON.parse(state.future.pop());
     state.words = snap.words || []; state.cuts = snap.cuts || [];
+    markWordsDirty();
     syncUndoBtns(); renderWordList(); renderCutList(); renderTimeline(); scheduleSessionSave();
   }
 
@@ -292,6 +317,8 @@
       await ff.load();
       document.fonts.add(ff);
       state.loadedFonts.add(f.id);
+      state.styleVer += 1;
+      state.renderDirty = true;
       renderFontGrid();
     } catch { f.family = "Poppins"; }
   }
@@ -344,6 +371,7 @@
       state.media = data.media;
       state.words = Array.isArray(sess.words) ? sess.words : [];
       state.cuts = Array.isArray(sess.cuts) ? sess.cuts : [];
+      markWordsDirty();
       state.aspect = sess.aspect || (data.media.has_video && data.media.width > data.media.height ? "16:9" : "9:16");
       state.trimStyle = sess.trimStyle || "natural";
       state.language = sess.language || "tanglish";
@@ -412,6 +440,7 @@
       if (!res.ok) throw new Error(data.detail || "Upload failed");
       state.media = data;
       state.words = []; state.cuts = []; state.history = []; state.future = [];
+      markWordsDirty();
       state.enhancedUrl = null;
       if (!data.has_video) state.style.green_screen = true;
       // Create a brand-new project keeping all old projects safely below on Home!
@@ -563,7 +592,7 @@
   [["sizeRange", "size"], ["xPosRange", "x_pos"], ["yPosRange", "y_pos"], ["wplRange", "words_per_line"], ["strokeRange", "stroke"], ["glowRange", "glow"]].forEach(([id, key]) => {
     $(id).addEventListener("input", (e) => {
       state.style[key] = Number(e.target.value); syncStyleUI(); savePrefs();
-      if (key === "words_per_line") renderTimelineCaptions();
+      if (key === "words_per_line") { markWordsDirty(); renderTimelineCaptions(); }
     });
   });
   [["textColor", "text_color"], ["activeColor", "active_color"], ["bgColor", "bg_color"], ["gsColor", "green_color"]].forEach(([id, key]) => {
@@ -582,14 +611,21 @@
     try {
       const res = await fetch(apiUrl("/api/transcribe"), {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ media_id: state.media.id, language: $("langSelect").value || state.language || "tanglish" }),
+        body: JSON.stringify({
+          media_id: state.media.id,
+          language: $("langSelect").value || state.language || "tanglish",
+          two_pass: true,
+        }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Transcription failed");
       pushUndo();
       state.words = data.words || [];
+      markWordsDirty();
       renderWordList(); renderTimeline(); syncStyleUI(); scheduleSessionSave(true);
-      toast(`${state.words.length} words · ${data.engine}`);
+      const passTag = data.passes >= 2 ? " · 2-pass" : "";
+      const claudeTag = data.claude_polished ? " · Claude QA" : "";
+      toast(`${state.words.length} words · ${data.model || data.engine}${passTag}${claudeTag}`);
     } catch (err) { toast(err.message, "err"); }
     finally { btn.disabled = false; btn.textContent = "Generate"; }
   }
@@ -603,7 +639,7 @@
       const res = await fetch(apiUrl("/api/import-srt"), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text }) });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Invalid SRT");
-      pushUndo(); state.words = data.words || []; renderWordList(); renderTimeline(); syncStyleUI(); scheduleSessionSave(true);
+      pushUndo(); state.words = data.words || []; markWordsDirty(); renderWordList(); renderTimeline(); syncStyleUI(); scheduleSessionSave(true);
       toast(`${state.words.length} words imported`);
     } catch (err) { toast(err.message, "err"); }
     e.target.value = "";
@@ -651,7 +687,8 @@
     state.cuts.forEach((c) => {
       const row = document.createElement("div");
       row.className = `cut-item ${c.enabled ? "" : "disabled"}`;
-      row.innerHTML = `<div class="cut-meta"><span class="cut-time">${fmtTime(c.start)} → ${fmtTime(c.end)}</span><span class="cut-reason">${c.reason}${c.words ? " · " + c.words : ""}</span></div><button type="button" class="cut-toggle">${c.enabled ? "Restore" : "Cut"}</button>`;
+      const extraWords = c.words ? " · " + escHtml(c.words) : "";
+      row.innerHTML = `<div class="cut-meta"><span class="cut-time">${fmtTime(c.start)} → ${fmtTime(c.end)}</span><span class="cut-reason">${escHtml(c.reason)}${extraWords}</span></div><button type="button" class="cut-toggle">${c.enabled ? "Restore" : "Cut"}</button>`;
       row.addEventListener("click", () => { mediaEl.currentTime = Math.max(0, c.start - 0.3); });
       row.querySelector(".cut-toggle").addEventListener("click", (e) => {
         e.stopPropagation(); pushUndo(); c.enabled = !c.enabled; renderCutList(); renderTimelineCuts(); scheduleSessionSave();
@@ -667,26 +704,40 @@
   }
   function buildGroups() {
     const wpl = Math.max(1, Math.min(8, Number(state.style.words_per_line || 3)));
+    if (!state.groupsDirty && state.groupsCacheWpl === wpl) return state.groupsCache;
     const groups = []; let cur = [];
     for (let i = 0; i < state.words.length; i++) {
       const w = state.words[i];
       if (!w.text || !w.text.trim()) continue;
       if (w.is_sfx || isSfxText(w.text)) {
         if (cur.length) {
-          groups.push({ start: cur[0].start, end: cur[cur.length - 1].end, words: cur });
+          groups.push({ start: Number(cur[0].start), end: Number(cur[cur.length - 1].end), words: cur });
           cur = [];
         }
-        groups.push({ start: w.start, end: w.end, words: [{ ...w, _origIdx: i }], is_sfx: true });
+        groups.push({ start: Number(w.start), end: Number(w.end), words: [{ ...w, _origIdx: i }], is_sfx: true });
         continue;
       }
       cur.push({ ...w, _origIdx: i });
-      const gap = i + 1 < state.words.length ? state.words[i + 1].start - w.end : 999;
+      const gap = i + 1 < state.words.length ? Number(state.words[i + 1].start) - Number(w.end) : 999;
       if (cur.length >= wpl || /[.!?।]$/.test(w.text.trim()) || gap > 0.45) {
-        groups.push({ start: cur[0].start, end: cur[cur.length - 1].end, words: cur }); cur = [];
+        groups.push({ start: Number(cur[0].start), end: Number(cur[cur.length - 1].end), words: cur }); cur = [];
       }
     }
-    if (cur.length) groups.push({ start: cur[0].start, end: cur[cur.length - 1].end, words: cur });
+    if (cur.length) groups.push({ start: Number(cur[0].start), end: Number(cur[cur.length - 1].end), words: cur });
+    state.groupsCache = groups;
+    state.groupsCacheWpl = wpl;
+    state.groupsDirty = false;
     return groups;
+  }
+
+  function findActiveGroup(t, groups) {
+    for (let i = 0; i < groups.length; i++) {
+      const g = groups[i];
+      const nextStart = i + 1 < groups.length ? groups[i + 1].start : Infinity;
+      const displayEnd = Math.min(g.end + 0.08, nextStart - 0.001);
+      if (t >= g.start && t <= displayEnd) return g;
+    }
+    return null;
   }
 
   const capCanvas = $("captionCanvas");
@@ -696,6 +747,7 @@
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     capCanvas.width = Math.max(2, Math.round(rect.width * dpr));
     capCanvas.height = Math.max(2, Math.round(rect.height * dpr));
+    state.renderDirty = true;
   }
   window.addEventListener("resize", () => { resizeCanvas(); renderWaveform(); });
 
@@ -742,6 +794,7 @@
     mediaEl.pause();
     state.editingNewSpan = null;
     state.editingGroup = g;
+    state.editingWordIds = g.words.map((w) => w.id).filter(Boolean);
     const ed = $("inlineCapEditor");
     ed.style.left = `${state.style.x_pos}%`;
     ed.style.top = `${state.style.y_pos}%`;
@@ -752,19 +805,29 @@
     $("inlineCapInput").select();
   }
 
-  function _insertWordTokens(tokens, spanStart, spanEnd) {
-    const dur = Math.max(0.25, spanEnd - spanStart);
+  function _insertWordTokens(rawTokens, spanStart, spanEnd) {
+    // Merge standalone punctuation tokens (e.g. ',') onto previous word cleanly
+    const tokens = [];
+    for (const raw of rawTokens) {
+      if (!isSfxText(raw) && /^[\.,!?;:…—–\-]+$/.test(raw)) {
+        if (tokens.length && !isSfxText(tokens[tokens.length - 1])) tokens[tokens.length - 1] += raw;
+        continue;
+      }
+      tokens.push(raw);
+    }
+    if (!tokens.length) return [];
+    const dur = Math.max(0.2, spanEnd - spanStart);
     const out = [];
-    const totalChars = Math.max(1, tokens.reduce((a, b) => a + b.length, 0));
+    const totalChars = Math.max(1, tokens.reduce((a, b) => a + Math.max(1, b.length), 0));
     let cur = spanStart;
     tokens.forEach((tok, i) => {
-      const share = dur * (tok.length / totalChars);
+      const share = dur * (Math.max(1, tok.length) / totalChars);
       const endT = i === tokens.length - 1 ? spanEnd : Math.min(spanEnd, cur + Math.max(0.08, share));
       out.push({
-        id: Math.random().toString(36).slice(2, 10),
+        id: (crypto.randomUUID ? crypto.randomUUID().slice(0, 8) : Math.random().toString(36).slice(2, 10)),
         text: tok,
         start: Number(cur.toFixed(3)),
-        end: Number(Math.max(cur + 0.08, endT).toFixed(3)),
+        end: Number(Math.max(cur + 0.06, endT).toFixed(3)),
         is_sfx: isSfxText(tok),
       });
       cur = endT;
@@ -774,20 +837,22 @@
 
   function saveInlineCaptionEditor() {
     const raw = $("inlineCapInput").value.trim();
-    // Parse tokens keeping [sound cues] intact as single tokens!
     const newTokens = raw.match(/\[[^\]]+\]|\S+/g) || [];
     if (state.editingNewSpan) {
       if (newTokens.length) {
         pushUndo();
         const { start, end } = state.editingNewSpan;
         const added = _insertWordTokens(newTokens, start, end);
-        state.words.push(...added);
-        state.words.sort((a, b) => Number(a.start) - Number(b.start));
-        renderWordList();
-        renderTimelineCaptions();
-        syncStyleUI();
-        scheduleSessionSave(true);
-        toast("Caption added");
+        if (added.length) {
+          state.words.push(...added);
+          state.words.sort((a, b) => Number(a.start) - Number(b.start));
+          markWordsDirty();
+          renderWordList();
+          renderTimelineCaptions();
+          syncStyleUI();
+          scheduleSessionSave(true);
+          toast("Caption added");
+        }
       }
       closeInlineCaptionEditor();
       return;
@@ -795,19 +860,36 @@
 
     const g = state.editingGroup;
     if (!g) return;
+    // Resolve exact current indices using stable word IDs (never stale _origIdx!)
+    let idxs = [];
+    if (Array.isArray(state.editingWordIds) && state.editingWordIds.length) {
+      const idSet = new Set(state.editingWordIds);
+      state.words.forEach((w, i) => { if (idSet.has(w.id)) idxs.push(i); });
+    }
+    if (!idxs.length) {
+      const firstIdx = g.words[0]._origIdx;
+      const lastIdx = g.words[g.words.length - 1]._origIdx;
+      for (let i = firstIdx; i <= lastIdx; i++) if (state.words[i]) idxs.push(i);
+    }
+    if (!idxs.length) { closeInlineCaptionEditor(); return; }
+    const firstIdx = idxs[0];
+    const lastIdx = idxs[idxs.length - 1];
     pushUndo();
-    const firstIdx = g.words[0]._origIdx;
-    const lastIdx = g.words[g.words.length - 1]._origIdx;
     if (!newTokens.length) {
-      // Clearing text deletes the caption block
-      state.words.splice(firstIdx, lastIdx - firstIdx + 1);
+      const rmSet = new Set(idxs);
+      state.words = state.words.filter((_, i) => !rmSet.has(i));
       toast("Caption deleted");
     } else {
       const spanStart = Number(state.words[firstIdx].start);
       const spanEnd = Number(state.words[lastIdx].end);
       const replacements = _insertWordTokens(newTokens, spanStart, spanEnd);
-      state.words.splice(firstIdx, lastIdx - firstIdx + 1, ...replacements);
+      const rmSet = new Set(idxs);
+      const before = state.words.slice(0, firstIdx).filter((_, i) => !rmSet.has(i));
+      const after = state.words.slice(firstIdx).filter((_, off) => !rmSet.has(firstIdx + off));
+      state.words = [...before, ...replacements, ...after];
+      state.words.sort((a, b) => Number(a.start) - Number(b.start));
     }
+    markWordsDirty();
     renderWordList();
     renderTimelineCaptions();
     syncStyleUI();
@@ -817,6 +899,7 @@
 
   function closeInlineCaptionEditor() {
     state.editingGroup = null;
+    state.editingWordIds = null;
     state.editingNewSpan = null;
     $("inlineCapEditor").classList.add("hidden");
   }
@@ -824,9 +907,15 @@
   function deleteCaptionGroup(g) {
     if (!g || !g.words.length) return;
     pushUndo();
-    const idxs = new Set(g.words.map((w) => w._origIdx));
-    state.words = state.words.filter((_, i) => !idxs.has(i));
+    const idSet = new Set(g.words.map((w) => w.id).filter(Boolean));
+    if (idSet.size === g.words.length) {
+      state.words = state.words.filter((w) => !idSet.has(w.id));
+    } else {
+      const idxs = new Set(g.words.map((w) => w._origIdx));
+      state.words = state.words.filter((_, i) => !idxs.has(i));
+    }
     state.selectedBlockKey = null;
+    markWordsDirty();
     renderWordList();
     renderTimelineCaptions();
     syncStyleUI();
@@ -858,8 +947,8 @@
     capCtx.clearRect(0, 0, W, H);
     if (!state.words.length) { state.activeGroupRef = null; $("stageEditPill").classList.add("hidden"); return; }
 
-    // Strict voice-locked display: never show captions early before speech starts!
-    const g = buildGroups().find((x) => t >= x.start && t <= x.end + 0.08);
+    // Strict voice-locked display with next-group overlap guard (matches backend renderer!)
+    const g = findActiveGroup(t, buildGroups());
     state.activeGroupRef = g || null;
     $("stageEditPill").classList.toggle("hidden", !g || !$("inlineCapEditor").classList.contains("hidden"));
     if (!g) return;
@@ -909,7 +998,7 @@
     let alpha = 1; let yOff = 0;
     if (s.animation === "fade") alpha = enterP;
     else if (s.animation === "bounce") yOff = (1 - easeOutBack(enterP)) * baseSize * 0.65;
-    else if (s.animation === "pop") alpha = Math.min(1, gAge / 0.1);
+    else if (s.animation === "pop") alpha = Math.min(1, 0.25 + (gAge / 0.1) * 0.75);
 
     capCtx.save();
     capCtx.globalAlpha = alpha;
@@ -1033,7 +1122,13 @@
         }
         $("curTime").textContent = fmtTime(t);
         $("playhead").style.left = `${Math.min(100, (t / Math.max(0.1, state.media.duration || 1)) * 100)}%`;
-        drawCaptions(t);
+        const isShine = state.style.highlight === "shine";
+        const drawKey = `${t.toFixed(3)}|${state.styleVer}|${state.words.length}|${capCanvas.width}x${capCanvas.height}`;
+        if (!mediaEl.paused || isShine || state.renderDirty || drawKey !== state.lastDrawKey) {
+          drawCaptions(t);
+          state.lastDrawKey = drawKey;
+          state.renderDirty = false;
+        }
       }
       state.rafId = requestAnimationFrame(tick);
     };
@@ -1236,6 +1331,40 @@
     cmpBefore.currentTime = t; cmpAfter.currentTime = t;
   });
 
+  function watchExportJob(jobId, { onUpdate, onDone, onError }) {
+    let closed = false;
+    let pollTimer = null;
+    const stopAll = () => {
+      closed = true;
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+      try { es.close(); } catch {}
+    };
+    const handleMsg = (msg) => {
+      if (closed || !msg) return;
+      onUpdate(msg);
+      if (msg.status === "done") { stopAll(); onDone(msg); }
+      else if (msg.status === "error") { stopAll(); onError(msg.error || "Job failed"); }
+    };
+    const startPollFallback = () => {
+      if (closed || pollTimer) return;
+      pollTimer = setInterval(async () => {
+        if (closed) return;
+        try {
+          const r = await fetch(apiUrl(`/api/export/${encodeURIComponent(jobId)}`));
+          if (r.ok) handleMsg(await r.json());
+        } catch {}
+      }, 1500);
+    };
+    const es = new EventSource(apiUrl(`/api/export/${encodeURIComponent(jobId)}/events`));
+    es.onmessage = (ev) => {
+      try { handleMsg(JSON.parse(ev.data)); } catch {}
+    };
+    es.onerror = () => {
+      try { es.close(); } catch {}
+      startPollFallback();
+    };
+  }
+
   $("runEnhanceBtn").addEventListener("click", async () => {
     if (!state.media) return;
     const btn = $("runEnhanceBtn"); btn.disabled = true;
@@ -1248,23 +1377,20 @@
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Enhance failed");
-      const es = new EventSource(apiUrl(`/api/export/${data.job.id}/events`));
-      es.onmessage = (ev) => {
-        const msg = JSON.parse(ev.data);
-        $("enhFill").style.width = `${msg.progress || 0}%`;
-        $("enhLabel").textContent = `${Math.round(msg.progress || 0)}% · ${msg.phase || ""}`;
-        if (msg.status === "done") {
-          es.close(); btn.disabled = false;
+      watchExportJob(data.job.id, {
+        onUpdate: (msg) => {
+          $("enhFill").style.width = `${msg.progress || 0}%`;
+          $("enhLabel").textContent = `${Math.round(msg.progress || 0)}% · ${msg.phase || ""}`;
+        },
+        onDone: (msg) => {
+          btn.disabled = false;
           state.enhancedUrl = msg.url; state.enhance.enabled = true;
           syncCompareVideos(); syncEnhanceUI();
           $("dlEnhancedLink").href = apiUrl(msg.url); $("dlEnhancedLink").classList.remove("hidden");
           scheduleSessionSave(); toast("Enhanced video ready");
-        } else if (msg.status === "error") { es.close(); btn.disabled = false; toast(msg.error || "Enhance failed", "err"); }
-      };
-      es.onerror = () => {
-        es.close();
-        if (btn.disabled) { btn.disabled = false; toast("Connection lost while enhancing", "err"); }
-      };
+        },
+        onError: (errMsg) => { btn.disabled = false; toast(errMsg || "Enhance failed", "err"); },
+      });
     } catch (err) { btn.disabled = false; toast(err.message, "err"); }
   });
 
@@ -1288,7 +1414,9 @@
         body: JSON.stringify({ media_id: state.media.id, words: state.words, words_per_line: state.style.words_per_line, cuts: state.cuts }),
       });
       if (!res.ok) throw new Error("SRT export failed");
-      const a = document.createElement("a"); a.href = URL.createObjectURL(await res.blob()); a.download = "caption-da.srt"; a.click();
+      const blobUrl = URL.createObjectURL(await res.blob());
+      const a = document.createElement("a"); a.href = blobUrl; a.download = "caption-da.srt"; a.click();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 2000);
       toast("SRT saved");
     } catch (err) { toast(err.message, "err"); }
   });
@@ -1310,21 +1438,18 @@
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Export failed");
-      const es = new EventSource(apiUrl(`/api/export/${data.job.id}/events`));
-      es.onmessage = (ev) => {
-        const msg = JSON.parse(ev.data);
-        $("epFill").style.width = `${msg.progress || 0}%`;
-        $("epLabel").textContent = `${Math.round(msg.progress || 0)}% · ${msg.phase || ""}`;
-        if (msg.status === "done") {
-          es.close(); btn.disabled = false;
+      watchExportJob(data.job.id, {
+        onUpdate: (msg) => {
+          $("epFill").style.width = `${msg.progress || 0}%`;
+          $("epLabel").textContent = `${Math.round(msg.progress || 0)}% · ${msg.phase || ""}`;
+        },
+        onDone: (msg) => {
+          btn.disabled = false;
           const link = $("downloadMp4Link"); link.href = apiUrl(msg.url); link.classList.remove("hidden");
           toast("Export ready");
-        } else if (msg.status === "error") { es.close(); btn.disabled = false; toast(msg.error || "Export failed", "err"); }
-      };
-      es.onerror = () => {
-        es.close();
-        if (btn.disabled) { btn.disabled = false; toast("Connection lost during export", "err"); }
-      };
+        },
+        onError: (errMsg) => { btn.disabled = false; toast(errMsg || "Export failed", "err"); },
+      });
     } catch (err) { btn.disabled = false; toast(err.message, "err"); }
   });
 

@@ -81,7 +81,7 @@ def fast_video_encode_args(width: int, height: int, high_quality: bool = True) -
         else:
             br = "8M" if high_quality else "6M"
         return ["-c:v", "h264_videotoolbox", "-b:v", br, "-allow_sw", "1", "-pix_fmt", "yuv420p"]
-    return ["-c:v", "libx264", "-preset", "veryfast" if high_quality else "ultrafast", "-crf", "18", "-pix_fmt", "yuv420p"]
+    return ["-c:v", "libx264", "-preset", "veryfast" if high_quality else "ultrafast", "-crf", "18" if high_quality else "20", "-threads", "0", "-pix_fmt", "yuv420p"]
 
 SUPPORTED_LANGUAGES = [
     {"id": "auto", "label": "Auto Detect", "whisper": None, "romanize": False},
@@ -121,7 +121,7 @@ def probe_media(path: Path) -> dict[str, Any]:
         "-show_entries", "format=duration:stream=codec_type,width,height,r_frame_rate",
         "-of", "json", str(path),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
     if res.returncode != 0:
         raise ValueError("Could not read media file.")
     data = json.loads(res.stdout or "{}")

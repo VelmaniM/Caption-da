@@ -73,8 +73,9 @@ def enhance_video_file(
         on_progress(10.0, "Enhancing (hardware accelerated)…")
 
     cmd = [
-        FFMPEG_BIN, "-y", "-v", "error",
+        FFMPEG_BIN, "-nostdin", "-y", "-v", "error",
         "-i", str(src_path),
+        "-map", "0:v:0", "-map", "0:a:0?", "-sn",
         "-vf", vf,
         *fast_video_encode_args(out_w, out_h, high_quality=True),
         "-c:a", "copy",
@@ -99,6 +100,7 @@ def enhance_video_file(
             raise RuntimeError(f"Enhance failed: {err[:260]}")
     except Exception:
         proc.kill()
+        proc.wait()
         raise
 
     if on_progress:
